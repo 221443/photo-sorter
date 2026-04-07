@@ -31,6 +31,11 @@ const METADATA_PRIMARY_FIELDS = [
   'ContentCreateDate'
 ];
 
+const IGNORED_DIRECTORY_NAMES = new Set([
+  'system volume information',
+  '$recycle.bin'
+]);
+
 function normalizePathKey(filePath) {
   const resolvedPath = path.resolve(filePath);
   return CASE_INSENSITIVE_PATHS ? resolvedPath.toLowerCase() : resolvedPath;
@@ -173,6 +178,28 @@ function buildCollisionPath(targetPath, index) {
   return path.join(directory, `${stem} (${index})${extension}`);
 }
 
+async function mapWithConcurrency(items, limit, mapper) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+
+      if (currentIndex >= items.length) {
+        return;
+      }
+
+      results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+    }
+  }
+
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
 function createHashStream(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -237,6 +264,11 @@ class PhotoSorter {
     this.metadataCache = new Map();
     this.destinationEntriesByPath = new Map();
     this.destinationEntriesBySize = new Map();
+    this.destinationEntriesByHash = new Map();
+    this.actionPrintCount = 0;
+    this.actionPrintLimit = 200;
+    this.actionLogSuppressed = false;
+    this.resolutionConcurrency = 8;
   }
 
   async close() {
@@ -260,6 +292,7 @@ class PhotoSorter {
       metadataFilesHandled: 0,
       renamedOnCollision: 0,
       skippedSymlinks: 0,
+      skippedUnreadableEntries: 0,
       ambiguousSidecars: [],
       failures: [],
       startedAt: new Date().toISOString(),
@@ -269,11 +302,17 @@ class PhotoSorter {
     const sourceScan = await this.walkFiles(this.config.source);
     report.scannedSourceFiles = sourceScan.files.length;
     report.skippedSymlinks += sourceScan.skippedSymlinks;
+    report.skippedUnreadableEntries += sourceScan.skippedUnreadableEntries;
+    report.failures.push(...sourceScan.failures);
 
     const destinationExists = await fileExists(this.config.destination);
-    const destinationScan = destinationExists ? await this.walkFiles(this.config.destination) : { files: [], skippedSymlinks: 0 };
+    const destinationScan = destinationExists
+      ? await this.walkFiles(this.config.destination)
+      : { files: [], skippedSymlinks: 0, skippedUnreadableEntries: 0, failures: [] };
     report.scannedDestinationFiles = destinationScan.files.length;
     report.skippedSymlinks += destinationScan.skippedSymlinks;
+    report.skippedUnreadableEntries += destinationScan.skippedUnreadableEntries;
+    report.failures.push(...destinationScan.failures);
 
     this.registerExistingDestinationFiles(destinationScan.files);
 
@@ -285,10 +324,26 @@ class PhotoSorter {
     const regularRecords = sourceRecords.filter((record) => !assignedSidecars.has(record.absPath) && record.category !== 'media');
     const orderedRecords = [...mediaRecords, ...regularRecords];
     const actions = [];
+    const resolutions = await mapWithConcurrency(
+      orderedRecords,
+      this.resolutionConcurrency,
+      async (record) => {
+        try {
+          return { record, resolution: await this.resolveYear(record), error: null };
+        } catch (error) {
+          return { record, resolution: null, error };
+        }
+      }
+    );
 
-    for (const record of orderedRecords) {
+    for (const item of resolutions) {
+      const record = item.record;
       try {
-        const resolution = await this.resolveYear(record);
+        if (item.error) {
+          throw item.error;
+        }
+
+        const resolution = item.resolution;
         const yearBucket = getYearBucket(resolution.date, this.config.unknownYearFolder);
         if (!resolution.date) {
           report.unknownYearCount += 1;
@@ -321,6 +376,16 @@ class PhotoSorter {
   }
 
   printAction(action) {
+    if (this.actionPrintCount >= this.actionPrintLimit) {
+      if (!this.actionLogSuppressed) {
+        const prefix = this.config.dryRun ? '[DRY RUN]' : '[PLAN]';
+        console.log(`${prefix} additional actions suppressed after ${this.actionPrintLimit} entries`);
+        this.actionLogSuppressed = true;
+      }
+      return;
+    }
+
+    this.actionPrintCount += 1;
     const prefix = this.config.dryRun ? '[DRY RUN]' : '[PLAN]';
 
     if (action.kind === 'duplicate') {
@@ -527,6 +592,37 @@ class PhotoSorter {
     this.destinationEntriesBySize.set(record.stats.size, sizeEntries);
   }
 
+  async getHashIndexForSize(size) {
+    if (this.destinationEntriesByHash.has(size)) {
+      return this.destinationEntriesByHash.get(size);
+    }
+
+    const hashIndex = new Map();
+    const sizeEntries = this.destinationEntriesBySize.get(size) || [];
+
+    for (const entry of sizeEntries) {
+      const hash = await this.computeHash(entry.comparePath);
+      if (!hashIndex.has(hash)) {
+        hashIndex.set(hash, entry);
+      }
+    }
+
+    this.destinationEntriesByHash.set(size, hashIndex);
+    return hashIndex;
+  }
+
+  async registerHashEntry(entry) {
+    if (!this.destinationEntriesByHash.has(entry.size)) {
+      return;
+    }
+
+    const hashIndex = this.destinationEntriesByHash.get(entry.size);
+    const hash = await this.computeHash(entry.comparePath);
+    if (!hashIndex.has(hash)) {
+      hashIndex.set(hash, entry);
+    }
+  }
+
   async planAction(record, yearBucket, category, dateSource, report) {
     const duplicateEntry = await this.findDuplicate(record);
     if (duplicateEntry) {
@@ -567,6 +663,11 @@ class PhotoSorter {
     }
 
     this.registerPlannedDestination(targetPath, record);
+    await this.registerHashEntry({
+      outputPath: targetPath,
+      comparePath: record.absPath,
+      size: record.stats.size
+    });
 
     return {
       kind: this.config.operation,
@@ -598,9 +699,11 @@ class PhotoSorter {
       return { date: filenameDate, source: 'filename' };
     }
 
-    const metadataDate = await this.readMetadataDate(record.absPath);
-    if (metadataDate) {
-      return { date: metadataDate, source: 'metadata' };
+    if (record.category === 'media') {
+      const metadataDate = await this.readMetadataDate(record.absPath);
+      if (metadataDate) {
+        return { date: metadataDate, source: 'metadata' };
+      }
     }
 
     if (record.stats.mtime instanceof Date && !Number.isNaN(record.stats.mtime.getTime())) {
@@ -644,14 +747,8 @@ class PhotoSorter {
     }
 
     const recordHash = await this.computeHash(record.absPath);
-    for (const entry of sizeEntries) {
-      const candidateHash = await this.computeHash(entry.comparePath);
-      if (candidateHash === recordHash) {
-        return entry;
-      }
-    }
-
-    return null;
+    const hashIndex = await this.getHashIndexForSize(record.stats.size);
+    return hashIndex.get(recordHash) || null;
   }
 
   async areFilesEquivalent(leftPath, rightPath, leftSize) {
@@ -683,11 +780,21 @@ class PhotoSorter {
   async walkFiles(rootPath) {
     const files = [];
     let skippedSymlinks = 0;
+    let skippedUnreadableEntries = 0;
+    const failures = [];
     const pending = [rootPath];
 
     while (pending.length > 0) {
       const currentPath = pending.pop();
-      const entries = await fs.readdir(currentPath, { withFileTypes: true });
+      let entries;
+
+      try {
+        entries = await fs.readdir(currentPath, { withFileTypes: true });
+      } catch (error) {
+        skippedUnreadableEntries += 1;
+        failures.push({ source: currentPath, message: error.message });
+        continue;
+      }
 
       for (const entry of entries) {
         const absolutePath = path.join(currentPath, entry.name);
@@ -698,6 +805,11 @@ class PhotoSorter {
         }
 
         if (entry.isDirectory()) {
+          if (IGNORED_DIRECTORY_NAMES.has(entry.name.toLowerCase())) {
+            skippedUnreadableEntries += 1;
+            failures.push({ source: absolutePath, message: 'Skipped ignored system directory.' });
+            continue;
+          }
           pending.push(absolutePath);
           continue;
         }
@@ -706,7 +818,16 @@ class PhotoSorter {
           continue;
         }
 
-        const stats = await fs.stat(absolutePath);
+        let stats;
+
+        try {
+          stats = await fs.stat(absolutePath);
+        } catch (error) {
+          skippedUnreadableEntries += 1;
+          failures.push({ source: absolutePath, message: error.message });
+          continue;
+        }
+
         files.push({
           absPath: absolutePath,
           name: entry.name,
@@ -717,7 +838,7 @@ class PhotoSorter {
     }
 
     files.sort((left, right) => left.absPath.localeCompare(right.absPath));
-    return { files, skippedSymlinks };
+    return { files, skippedSymlinks, skippedUnreadableEntries, failures };
   }
 }
 

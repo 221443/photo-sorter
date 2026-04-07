@@ -54,6 +54,7 @@ function printSummary(report) {
   console.log(`Renamed on collision: ${report.renamedOnCollision}`);
   console.log(`Ambiguous sidecars: ${report.ambiguousSidecars.length}`);
   console.log(`Symlinks skipped: ${report.skippedSymlinks}`);
+  console.log(`Unreadable entries skipped: ${report.skippedUnreadableEntries}`);
   console.log(`Failures: ${report.failures.length}`);
 
   if (report.ambiguousSidecars.length > 0) {
