@@ -1,10 +1,10 @@
-source: ./messy folder
-destination: ./sorted output
-operation: copy
-dryRun: true
+source: 'Y:\Vše foto'
+destination: 'Y:\sorted_foto'
+operation: move
+dryRun: false
 detectDuplicatesInDryRun: false
 unknownYearFolder: unknown
-reportPath: ./sorted output/last-run-report.json
+reportPath: 'Y:\sorted_foto\last-run-report.json'
 
 extensions:
   media:
