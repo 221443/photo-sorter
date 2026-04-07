@@ -1,0 +1,32 @@
+# Paths are resolved relative to this file.
+source: ./messy folder
+destination: ./sorted output
+
+# Allowed values: copy, move
+operation: copy
+
+# When true, print planned actions without changing files.
+dryRun: true
+
+# Files with no resolvable year go under <destination>/<unknownYearFolder>/...
+unknownYearFolder: unknown
+
+# Optional. When set, a JSON summary is written here after each run.
+reportPath: ./sorted output/last-run-report.json
+
+# These lists are merged with the built-in defaults.
+extensions:
+  media:
+    - .jpg
+    - .jpeg
+    - .png
+    - .heic
+    - .mp4
+    - .mov
+    - .mp3
+  documents:
+    - .pdf
+    - .docx
+    - .xlsx
+    - .txt
+    - .csv

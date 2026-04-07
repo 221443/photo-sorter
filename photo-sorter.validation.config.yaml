@@ -1,0 +1,6 @@
+source: ./messy folder
+destination: ./validation output
+operation: copy
+dryRun: false
+unknownYearFolder: unknown
+reportPath: ./validation output/last-run-report.json

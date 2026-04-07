@@ -1,0 +1,22 @@
+{
+  "name": "photo-sorter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "YAML-driven photo and file sorter for mixed folders.",
+  "main": "src/index.js",
+  "scripts": {
+    "sort": "node src/index.js",
+    "sort:sample": "node src/index.js --config photo-sorter.config.yaml"
+  },
+  "keywords": [
+    "photos",
+    "organizer",
+    "sorter",
+    "yaml"
+  ],
+  "license": "UNLICENSED",
+  "dependencies": {
+    "exiftool-vendored": "^35.15.1",
+    "yaml": "^2.8.3"
+  }
+}
