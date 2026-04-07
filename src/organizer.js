@@ -1,9 +1,10 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 
 const YAML = require('yaml');
-const { exiftool } = require('exiftool-vendored');
+const { ExifTool } = require('exiftool-vendored');
 
 const CASE_INSENSITIVE_PATHS = process.platform === 'win32' || process.platform === 'darwin';
 
@@ -29,6 +30,19 @@ const METADATA_PRIMARY_FIELDS = [
   'MediaCreateDate',
   'TrackCreateDate',
   'ContentCreateDate'
+];
+
+const METADATA_READ_ARGS = [
+  '-fast',
+  '-DateAcquired',
+  '-SubSecDateTimeOriginal',
+  '-DateTimeOriginal',
+  '-DateTaken',
+  '-CreateDate',
+  '-CreationDate',
+  '-MediaCreateDate',
+  '-TrackCreateDate',
+  '-ContentCreateDate'
 ];
 
 const IGNORED_DIRECTORY_NAMES = new Set([
@@ -251,6 +265,7 @@ async function normalizeConfig(configPath) {
     destination,
     operation,
     dryRun: Boolean(rawConfig.dryRun),
+    detectDuplicatesInDryRun: rawConfig.detectDuplicatesInDryRun === true,
     unknownYearFolder: String(rawConfig.unknownYearFolder || 'unknown'),
     reportPath: rawConfig.reportPath ? path.resolve(configDirectory, rawConfig.reportPath) : null,
     extensions: mergeExtensions(rawConfig.extensions || {})
@@ -260,19 +275,36 @@ async function normalizeConfig(configPath) {
 class PhotoSorter {
   constructor(config) {
     this.config = config;
-    this.hashCache = new Map();
+    this.fullHashCache = new Map();
+    this.quickFingerprintCache = new Map();
     this.metadataCache = new Map();
     this.destinationEntriesByPath = new Map();
     this.destinationEntriesBySize = new Map();
     this.destinationEntriesByHash = new Map();
+    this.destinationEntriesByFingerprint = new Map();
     this.actionPrintCount = 0;
     this.actionPrintLimit = 200;
     this.actionLogSuppressed = false;
-    this.resolutionConcurrency = 8;
+    this.progressLogInterval = 1000;
+    this.exiftoolMaxProcs = Math.max(2, Math.min(8, Math.ceil(this.getAvailableParallelism() / 2)));
+    this.exiftool = new ExifTool({
+      maxProcs: this.exiftoolMaxProcs,
+      minDelayBetweenSpawnMillis: 0,
+      streamFlushMillis: 10
+    });
+    this.resolutionConcurrency = Math.max(4, this.exiftoolMaxProcs * 4);
   }
 
   async close() {
-    await exiftool.end();
+    await this.exiftool.end();
+  }
+
+  getAvailableParallelism() {
+    return typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  }
+
+  shouldDetectDuplicates() {
+    return !this.config.dryRun || this.config.detectDuplicatesInDryRun;
   }
 
   async run() {
@@ -324,13 +356,24 @@ class PhotoSorter {
     const regularRecords = sourceRecords.filter((record) => !assignedSidecars.has(record.absPath) && record.category !== 'media');
     const orderedRecords = [...mediaRecords, ...regularRecords];
     const actions = [];
+    let resolvedCount = 0;
+    let plannedCount = 0;
     const resolutions = await mapWithConcurrency(
       orderedRecords,
       this.resolutionConcurrency,
       async (record) => {
         try {
-          return { record, resolution: await this.resolveYear(record), error: null };
+          const resolution = await this.resolveYear(record);
+          resolvedCount += 1;
+          if (resolvedCount === this.progressLogInterval || resolvedCount % this.progressLogInterval === 0 || resolvedCount === orderedRecords.length) {
+            console.log(`Progress: resolved dates for ${resolvedCount}/${orderedRecords.length} files`);
+          }
+          return { record, resolution, error: null };
         } catch (error) {
+          resolvedCount += 1;
+          if (resolvedCount === this.progressLogInterval || resolvedCount % this.progressLogInterval === 0 || resolvedCount === orderedRecords.length) {
+            console.log(`Progress: resolved dates for ${resolvedCount}/${orderedRecords.length} files`);
+          }
           return { record, resolution: null, error };
         }
       }
@@ -358,6 +401,11 @@ class PhotoSorter {
             const sidecarAction = await this.planAction(sidecar, yearBucket, 'metadata', `sidecar:${record.name}`, report);
             actions.push(sidecarAction);
           }
+        }
+
+        plannedCount += 1;
+        if (plannedCount === this.progressLogInterval || plannedCount % this.progressLogInterval === 0 || plannedCount === orderedRecords.length) {
+          console.log(`Progress: planned actions for ${plannedCount}/${orderedRecords.length} source files`);
         }
       } catch (error) {
         report.failures.push({ source: record.absPath, message: error.message });
@@ -573,9 +621,11 @@ class PhotoSorter {
       };
 
       this.destinationEntriesByPath.set(normalizePathKey(entry.absPath), destinationEntry);
-      const sizeEntries = this.destinationEntriesBySize.get(entry.stats.size) || [];
-      sizeEntries.push(destinationEntry);
-      this.destinationEntriesBySize.set(entry.stats.size, sizeEntries);
+      if (this.shouldDetectDuplicates()) {
+        const sizeEntries = this.destinationEntriesBySize.get(entry.stats.size) || [];
+        sizeEntries.push(destinationEntry);
+        this.destinationEntriesBySize.set(entry.stats.size, sizeEntries);
+      }
     }
   }
 
@@ -587,9 +637,11 @@ class PhotoSorter {
     };
 
     this.destinationEntriesByPath.set(normalizePathKey(targetPath), destinationEntry);
-    const sizeEntries = this.destinationEntriesBySize.get(record.stats.size) || [];
-    sizeEntries.push(destinationEntry);
-    this.destinationEntriesBySize.set(record.stats.size, sizeEntries);
+    if (this.shouldDetectDuplicates()) {
+      const sizeEntries = this.destinationEntriesBySize.get(record.stats.size) || [];
+      sizeEntries.push(destinationEntry);
+      this.destinationEntriesBySize.set(record.stats.size, sizeEntries);
+    }
   }
 
   async getHashIndexForSize(size) {
@@ -611,15 +663,48 @@ class PhotoSorter {
     return hashIndex;
   }
 
+  async getFingerprintIndexForSize(size) {
+    if (this.destinationEntriesByFingerprint.has(size)) {
+      return this.destinationEntriesByFingerprint.get(size);
+    }
+
+    const fingerprintIndex = new Map();
+    const sizeEntries = this.destinationEntriesBySize.get(size) || [];
+
+    for (const entry of sizeEntries) {
+      const fingerprint = await this.computeQuickFingerprint(entry.comparePath, size);
+      const bucket = fingerprintIndex.get(fingerprint) || [];
+      bucket.push(entry);
+      fingerprintIndex.set(fingerprint, bucket);
+    }
+
+    this.destinationEntriesByFingerprint.set(size, fingerprintIndex);
+    return fingerprintIndex;
+  }
+
   async registerHashEntry(entry) {
-    if (!this.destinationEntriesByHash.has(entry.size)) {
+    if (!this.shouldDetectDuplicates()) {
       return;
     }
 
-    const hashIndex = this.destinationEntriesByHash.get(entry.size);
-    const hash = await this.computeHash(entry.comparePath);
-    if (!hashIndex.has(hash)) {
-      hashIndex.set(hash, entry);
+    if (!this.destinationEntriesByHash.has(entry.size) && !this.destinationEntriesByFingerprint.has(entry.size)) {
+      return;
+    }
+
+    if (this.destinationEntriesByFingerprint.has(entry.size)) {
+      const fingerprintIndex = this.destinationEntriesByFingerprint.get(entry.size);
+      const fingerprint = await this.computeQuickFingerprint(entry.comparePath, entry.size);
+      const bucket = fingerprintIndex.get(fingerprint) || [];
+      bucket.push(entry);
+      fingerprintIndex.set(fingerprint, bucket);
+    }
+
+    if (this.destinationEntriesByHash.has(entry.size)) {
+      const hashIndex = this.destinationEntriesByHash.get(entry.size);
+      const hash = await this.computeFullHash(entry.comparePath);
+      if (!hashIndex.has(hash)) {
+        hashIndex.set(hash, entry);
+      }
     }
   }
 
@@ -637,6 +722,7 @@ class PhotoSorter {
     }
 
     let targetPath = this.buildTargetPath(record.name, yearBucket, category);
+    const baseTargetPath = targetPath;
     let collisionIndex = 1;
     let wasRenamed = false;
 
@@ -644,6 +730,13 @@ class PhotoSorter {
       const existingEntry = this.destinationEntriesByPath.get(normalizePathKey(targetPath));
       if (!existingEntry) {
         break;
+      }
+
+      if (!this.shouldDetectDuplicates()) {
+        targetPath = buildCollisionPath(baseTargetPath, collisionIndex);
+        collisionIndex += 1;
+        wasRenamed = true;
+        continue;
       }
 
       if (await this.areFilesEquivalent(record.absPath, existingEntry.comparePath, record.stats.size)) {
@@ -657,7 +750,7 @@ class PhotoSorter {
         };
       }
 
-      targetPath = buildCollisionPath(this.buildTargetPath(record.name, yearBucket, category), collisionIndex);
+      targetPath = buildCollisionPath(baseTargetPath, collisionIndex);
       collisionIndex += 1;
       wasRenamed = true;
     }
@@ -724,7 +817,10 @@ class PhotoSorter {
 
     let value = null;
     try {
-      const tags = await exiftool.read(filePath);
+      const tags = await this.exiftool.readRaw(filePath, {
+        readArgs: METADATA_READ_ARGS,
+        ignoreMinorErrors: true
+      });
       for (const fieldName of METADATA_PRIMARY_FIELDS) {
         const parsed = coerceMetadataDate(tags[fieldName]);
         if (parsed) {
@@ -741,12 +837,23 @@ class PhotoSorter {
   }
 
   async findDuplicate(record) {
+    if (!this.shouldDetectDuplicates()) {
+      return null;
+    }
+
     const sizeEntries = this.destinationEntriesBySize.get(record.stats.size) || [];
     if (sizeEntries.length === 0) {
       return null;
     }
 
-    const recordHash = await this.computeHash(record.absPath);
+    const recordFingerprint = await this.computeQuickFingerprint(record.absPath, record.stats.size);
+    const fingerprintIndex = await this.getFingerprintIndexForSize(record.stats.size);
+    const candidateEntries = fingerprintIndex.get(recordFingerprint) || [];
+    if (candidateEntries.length === 0) {
+      return null;
+    }
+
+    const recordHash = await this.computeFullHash(record.absPath);
     const hashIndex = await this.getHashIndexForSize(record.stats.size);
     return hashIndex.get(recordHash) || null;
   }
@@ -762,19 +869,52 @@ class PhotoSorter {
     }
 
     const [leftHash, rightHash] = await Promise.all([
-      this.computeHash(leftPath),
-      this.computeHash(rightPath)
+      this.computeFullHash(leftPath),
+      this.computeFullHash(rightPath)
     ]);
 
     return leftHash === rightHash;
   }
 
-  async computeHash(filePath) {
-    if (!this.hashCache.has(filePath)) {
-      this.hashCache.set(filePath, createHashStream(filePath));
+  async computeFullHash(filePath) {
+    if (!this.fullHashCache.has(filePath)) {
+      this.fullHashCache.set(filePath, createHashStream(filePath));
     }
 
-    return this.hashCache.get(filePath);
+    return this.fullHashCache.get(filePath);
+  }
+
+  async computeQuickFingerprint(filePath, size) {
+    if (!this.quickFingerprintCache.has(filePath)) {
+      this.quickFingerprintCache.set(filePath, this.createQuickFingerprint(filePath, size));
+    }
+
+    return this.quickFingerprintCache.get(filePath);
+  }
+
+  async createQuickFingerprint(filePath, size) {
+    const handle = await fs.open(filePath, 'r');
+
+    try {
+      const sampleSize = Math.min(65536, size);
+      const headBuffer = Buffer.alloc(sampleSize);
+      await handle.read(headBuffer, 0, sampleSize, 0);
+
+      const hash = crypto.createHash('sha1');
+      hash.update(String(size));
+      hash.update(headBuffer);
+
+      if (size > sampleSize) {
+        const tailSize = Math.min(65536, size - sampleSize);
+        const tailBuffer = Buffer.alloc(tailSize);
+        await handle.read(tailBuffer, 0, tailSize, size - tailSize);
+        hash.update(tailBuffer);
+      }
+
+      return hash.digest('hex');
+    } finally {
+      await handle.close();
+    }
   }
 
   async walkFiles(rootPath) {

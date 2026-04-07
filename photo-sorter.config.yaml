@@ -2,6 +2,7 @@ source: ./messy folder
 destination: ./sorted output
 operation: copy
 dryRun: true
+detectDuplicatesInDryRun: false
 unknownYearFolder: unknown
 reportPath: ./sorted output/last-run-report.json
 

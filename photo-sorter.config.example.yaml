@@ -8,6 +8,10 @@ operation: copy
 # When true, print planned actions without changing files.
 dryRun: true
 
+# Dry-runs skip expensive duplicate hashing by default for speed on large trees.
+# Set to true only when you need exact duplicate counts in a dry-run.
+detectDuplicatesInDryRun: false
+
 # Files with no resolvable year go under <destination>/<unknownYearFolder>/...
 unknownYearFolder: unknown
 
