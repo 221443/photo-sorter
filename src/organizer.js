@@ -224,6 +224,170 @@ function createHashStream(filePath) {
   });
 }
 
+function formatCount(value) {
+  return Number(value || 0).toLocaleString('en-US');
+}
+
+function formatDuration(milliseconds) {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) {
+    return '--:--';
+  }
+
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function formatProgressBar(current, total, width = 24) {
+  if (!Number.isFinite(total) || total <= 0) {
+    return `[${'-'.repeat(width)}]`;
+  }
+
+  const ratio = Math.max(0, Math.min(1, current / total));
+  const filled = Math.round(ratio * width);
+  return `[${'#'.repeat(filled)}${'-'.repeat(width - filled)}]`;
+}
+
+class ProgressReporter {
+  constructor(stream = process.stdout) {
+    this.stream = stream;
+    this.isTTY = Boolean(stream && stream.isTTY);
+    this.stage = null;
+    this.lastLineLength = 0;
+    this.spinnerIndex = 0;
+  }
+
+  startStage(label, total = null, detail = '') {
+    this.finishStage();
+    this.stage = {
+      label,
+      total,
+      detail,
+      current: 0,
+      startedAt: Date.now(),
+      lastRenderedAt: 0,
+      lastLoggedCurrent: -1
+    };
+    this.render(true);
+  }
+
+  set(current, detail) {
+    if (!this.stage) {
+      return;
+    }
+
+    if (typeof current === 'number') {
+      this.stage.current = current;
+    }
+
+    if (typeof detail === 'string') {
+      this.stage.detail = detail;
+    }
+
+    this.render(false);
+  }
+
+  advance(delta = 1, detail) {
+    if (!this.stage) {
+      return;
+    }
+
+    this.stage.current += delta;
+    if (typeof detail === 'string') {
+      this.stage.detail = detail;
+    }
+
+    this.render(false);
+  }
+
+  finishStage(detail) {
+    if (!this.stage) {
+      return;
+    }
+
+    if (typeof detail === 'string') {
+      this.stage.detail = detail;
+    }
+
+    this.render(true, true);
+    this.stage = null;
+    this.lastLineLength = 0;
+  }
+
+  log(message) {
+    if (!message) {
+      return;
+    }
+
+    if (this.isTTY && this.stage) {
+      this.stream.write('\n');
+      this.stream.write(`${message}\n`);
+      this.lastLineLength = 0;
+      this.render(true);
+      return;
+    }
+
+    console.log(message);
+  }
+
+  render(force = false, done = false) {
+    if (!this.stage) {
+      return;
+    }
+
+    const now = Date.now();
+    if (!force && now - this.stage.lastRenderedAt < 200) {
+      return;
+    }
+
+    const line = this.composeLine(now, done);
+
+    if (this.isTTY) {
+      const paddedLine = line.padEnd(this.lastLineLength);
+      this.stream.write(`\r${paddedLine}`);
+      this.lastLineLength = Math.max(this.lastLineLength, line.length);
+      if (done) {
+        this.stream.write('\n');
+        this.lastLineLength = 0;
+      }
+    } else {
+      const shouldLog = force || done || this.stage.total === null || this.stage.current !== this.stage.lastLoggedCurrent;
+      if (shouldLog) {
+        console.log(line);
+        this.stage.lastLoggedCurrent = this.stage.current;
+      }
+    }
+
+    this.stage.lastRenderedAt = now;
+  }
+
+  composeLine(now, done) {
+    const elapsed = now - this.stage.startedAt;
+    const detail = this.stage.detail ? ` | ${this.stage.detail}` : '';
+
+    if (typeof this.stage.total === 'number') {
+      const percent = this.stage.total === 0 ? 100 : (this.stage.current / this.stage.total) * 100;
+      const eta = this.stage.current > 0 && this.stage.current < this.stage.total
+        ? (elapsed / this.stage.current) * (this.stage.total - this.stage.current)
+        : 0;
+      const bar = formatProgressBar(this.stage.current, this.stage.total);
+      const etaText = this.stage.current > 0 && this.stage.current < this.stage.total ? ` | eta ${formatDuration(eta)}` : '';
+      return `${done ? 'Done' : 'Work'} ${this.stage.label} ${bar} ${percent.toFixed(1).padStart(5, ' ')}% ${formatCount(this.stage.current)}/${formatCount(this.stage.total)} | elapsed ${formatDuration(elapsed)}${etaText}${detail}`;
+    }
+
+    const spinnerFrames = ['-', '\\', '|', '/'];
+    const spinner = done ? 'Done' : spinnerFrames[this.spinnerIndex++ % spinnerFrames.length];
+    return `${spinner} ${this.stage.label} | elapsed ${formatDuration(elapsed)}${detail}`;
+  }
+}
+
 async function normalizeConfig(configPath) {
   const resolvedConfigPath = path.resolve(configPath);
   const configDirectory = path.dirname(resolvedConfigPath);
@@ -283,9 +447,10 @@ class PhotoSorter {
     this.destinationEntriesByHash = new Map();
     this.destinationEntriesByFingerprint = new Map();
     this.actionPrintCount = 0;
-    this.actionPrintLimit = 200;
+    this.actionPrintLimit = this.config.dryRun ? 25 : 10;
     this.actionLogSuppressed = false;
     this.progressLogInterval = 1000;
+    this.progress = new ProgressReporter();
     this.exiftoolMaxProcs = Math.max(2, Math.min(8, Math.ceil(this.getAvailableParallelism() / 2)));
     this.exiftool = new ExifTool({
       maxProcs: this.exiftoolMaxProcs,
@@ -331,7 +496,9 @@ class PhotoSorter {
       finishedAt: null
     };
 
-    const sourceScan = await this.walkFiles(this.config.source);
+    this.progress.log(`Starting ${this.config.dryRun ? 'dry-run' : this.config.operation} from ${this.config.source} to ${this.config.destination}`);
+
+    const sourceScan = await this.walkFiles(this.config.source, 'Scanning source tree');
     report.scannedSourceFiles = sourceScan.files.length;
     report.skippedSymlinks += sourceScan.skippedSymlinks;
     report.skippedUnreadableEntries += sourceScan.skippedUnreadableEntries;
@@ -339,7 +506,7 @@ class PhotoSorter {
 
     const destinationExists = await fileExists(this.config.destination);
     const destinationScan = destinationExists
-      ? await this.walkFiles(this.config.destination)
+      ? await this.walkFiles(this.config.destination, 'Scanning destination tree')
       : { files: [], skippedSymlinks: 0, skippedUnreadableEntries: 0, failures: [] };
     report.scannedDestinationFiles = destinationScan.files.length;
     report.skippedSymlinks += destinationScan.skippedSymlinks;
@@ -358,6 +525,15 @@ class PhotoSorter {
     const actions = [];
     let resolvedCount = 0;
     let plannedCount = 0;
+    const resolutionStats = {
+      filename: 0,
+      metadata: 0,
+      filesystem: 0,
+      unknown: 0,
+      errors: 0
+    };
+
+    this.progress.startStage('Resolving years', orderedRecords.length, 'filename 0 | metadata 0 | filesystem 0 | unknown 0');
     const resolutions = await mapWithConcurrency(
       orderedRecords,
       this.resolutionConcurrency,
@@ -365,19 +541,38 @@ class PhotoSorter {
         try {
           const resolution = await this.resolveYear(record);
           resolvedCount += 1;
-          if (resolvedCount === this.progressLogInterval || resolvedCount % this.progressLogInterval === 0 || resolvedCount === orderedRecords.length) {
-            console.log(`Progress: resolved dates for ${resolvedCount}/${orderedRecords.length} files`);
+          if (resolution.source === 'filename') {
+            resolutionStats.filename += 1;
+          } else if (resolution.source === 'metadata') {
+            resolutionStats.metadata += 1;
+          } else if (resolution.source === 'mtime' || resolution.source === 'birthtime') {
+            resolutionStats.filesystem += 1;
+          } else {
+            resolutionStats.unknown += 1;
           }
+          this.progress.set(
+            resolvedCount,
+            `filename ${formatCount(resolutionStats.filename)} | metadata ${formatCount(resolutionStats.metadata)} | filesystem ${formatCount(resolutionStats.filesystem)} | unknown ${formatCount(resolutionStats.unknown)}`
+          );
           return { record, resolution, error: null };
         } catch (error) {
           resolvedCount += 1;
-          if (resolvedCount === this.progressLogInterval || resolvedCount % this.progressLogInterval === 0 || resolvedCount === orderedRecords.length) {
-            console.log(`Progress: resolved dates for ${resolvedCount}/${orderedRecords.length} files`);
-          }
+          resolutionStats.errors += 1;
+          this.progress.set(
+            resolvedCount,
+            `filename ${formatCount(resolutionStats.filename)} | metadata ${formatCount(resolutionStats.metadata)} | filesystem ${formatCount(resolutionStats.filesystem)} | unknown ${formatCount(resolutionStats.unknown)} | errors ${formatCount(resolutionStats.errors)}`
+          );
           return { record, resolution: null, error };
         }
       }
     );
+    this.progress.finishStage(`filename ${formatCount(resolutionStats.filename)} | metadata ${formatCount(resolutionStats.metadata)} | filesystem ${formatCount(resolutionStats.filesystem)} | unknown ${formatCount(resolutionStats.unknown)} | errors ${formatCount(resolutionStats.errors)}`);
+
+    let plannedWrites = 0;
+    let plannedDuplicates = 0;
+    let plannedMetadata = 0;
+    let plannedRenames = 0;
+    this.progress.startStage('Planning actions', orderedRecords.length, 'writes 0 | duplicates 0 | metadata 0 | renames 0');
 
     for (const item of resolutions) {
       const record = item.record;
@@ -394,23 +589,45 @@ class PhotoSorter {
 
         const action = await this.planAction(record, yearBucket, record.category, resolution.source, report);
         actions.push(action);
+        if (action.kind === 'duplicate') {
+          plannedDuplicates += 1;
+        } else {
+          plannedWrites += 1;
+          if (action.wasRenamed) {
+            plannedRenames += 1;
+          }
+          if (action.category === 'metadata') {
+            plannedMetadata += 1;
+          }
+        }
 
         if (record.category === 'media') {
           const sidecars = sidecarPlan.mediaToSidecars.get(record.absPath) || [];
           for (const sidecar of sidecars) {
             const sidecarAction = await this.planAction(sidecar, yearBucket, 'metadata', `sidecar:${record.name}`, report);
             actions.push(sidecarAction);
+            if (sidecarAction.kind === 'duplicate') {
+              plannedDuplicates += 1;
+            } else {
+              plannedWrites += 1;
+              plannedMetadata += 1;
+              if (sidecarAction.wasRenamed) {
+                plannedRenames += 1;
+              }
+            }
           }
         }
 
         plannedCount += 1;
-        if (plannedCount === this.progressLogInterval || plannedCount % this.progressLogInterval === 0 || plannedCount === orderedRecords.length) {
-          console.log(`Progress: planned actions for ${plannedCount}/${orderedRecords.length} source files`);
-        }
+        this.progress.set(
+          plannedCount,
+          `writes ${formatCount(plannedWrites)} | duplicates ${formatCount(plannedDuplicates)} | metadata ${formatCount(plannedMetadata)} | renames ${formatCount(plannedRenames)}`
+        );
       } catch (error) {
         report.failures.push({ source: record.absPath, message: error.message });
       }
     }
+    this.progress.finishStage(`writes ${formatCount(plannedWrites)} | duplicates ${formatCount(plannedDuplicates)} | metadata ${formatCount(plannedMetadata)} | renames ${formatCount(plannedRenames)}`);
 
     report.plannedWrites = actions.filter((action) => action.kind === 'copy' || action.kind === 'move').length;
 
@@ -451,11 +668,20 @@ class PhotoSorter {
     const duplicateDeleteActions = actions.filter((action) => action.kind === 'duplicate' && action.deleteSource);
 
     if (this.config.dryRun) {
+      this.progress.log(`Dry-run complete: ${formatCount(writeActions.length)} planned writes, ${formatCount(actions.filter((action) => action.kind === 'duplicate').length)} duplicates skipped.`);
       report.skippedDuplicates = actions.filter((action) => action.kind === 'duplicate').length;
       report.metadataFilesHandled = writeActions.filter((action) => action.category === 'metadata').length;
       report.renamedOnCollision = writeActions.filter((action) => action.wasRenamed).length;
       return;
     }
+
+    const totalOperations = writeActions.length + duplicateDeleteActions.length;
+    let completedOperations = 0;
+    this.progress.startStage(
+      `Executing ${this.config.operation} actions`,
+      totalOperations,
+      `copied ${formatCount(report.copied)} | moved ${formatCount(report.moved)} | duplicate deletes ${formatCount(report.deletedDuplicateSources)} | failures ${formatCount(report.failures.length)}`
+    );
 
     for (const action of writeActions) {
       try {
@@ -479,6 +705,12 @@ class PhotoSorter {
       } catch (error) {
         report.failures.push({ source: action.sourcePath, message: error.message });
       }
+
+      completedOperations += 1;
+      this.progress.set(
+        completedOperations,
+        `copied ${formatCount(report.copied)} | moved ${formatCount(report.moved)} | duplicate deletes ${formatCount(report.deletedDuplicateSources)} | failures ${formatCount(report.failures.length)}`
+      );
     }
 
     for (const action of duplicateDeleteActions) {
@@ -496,9 +728,16 @@ class PhotoSorter {
       } catch (error) {
         report.failures.push({ source: action.sourcePath, message: error.message });
       }
+
+      completedOperations += 1;
+      this.progress.set(
+        completedOperations,
+        `copied ${formatCount(report.copied)} | moved ${formatCount(report.moved)} | duplicate deletes ${formatCount(report.deletedDuplicateSources)} | failures ${formatCount(report.failures.length)}`
+      );
     }
 
     report.skippedDuplicates = actions.filter((action) => action.kind === 'duplicate').length;
+    this.progress.finishStage(`copied ${formatCount(report.copied)} | moved ${formatCount(report.moved)} | duplicate deletes ${formatCount(report.deletedDuplicateSources)} | failures ${formatCount(report.failures.length)}`);
   }
 
   async ensureExecutionTarget(action) {
@@ -550,6 +789,10 @@ class PhotoSorter {
 
     const mediaToSidecars = new Map();
     const sidecarToMedia = new Map();
+    const totalJsonRecords = [...jsonByDirectory.values()].reduce((sum, entries) => sum + entries.length, 0);
+    let processedJsonRecords = 0;
+
+    this.progress.startStage('Matching JSON sidecars', totalJsonRecords, 'matched 0 | ambiguous 0');
 
     for (const [directory, jsonRecords] of jsonByDirectory.entries()) {
       const mediaRecords = mediaByDirectory.get(directory) || [];
@@ -568,8 +811,16 @@ class PhotoSorter {
             matches: matches.map((entry) => entry.absPath)
           });
         }
+
+        processedJsonRecords += 1;
+        this.progress.set(
+          processedJsonRecords,
+          `matched ${formatCount(sidecarToMedia.size)} | ambiguous ${formatCount(report.ambiguousSidecars.length)}`
+        );
       }
     }
+
+    this.progress.finishStage(`matched ${formatCount(sidecarToMedia.size)} | ambiguous ${formatCount(report.ambiguousSidecars.length)}`);
 
     return { mediaToSidecars, sidecarToMedia };
   }
@@ -653,7 +904,7 @@ class PhotoSorter {
     const sizeEntries = this.destinationEntriesBySize.get(size) || [];
 
     for (const entry of sizeEntries) {
-      const hash = await this.computeHash(entry.comparePath);
+      const hash = await this.computeFullHash(entry.comparePath);
       if (!hashIndex.has(hash)) {
         hashIndex.set(hash, entry);
       }
@@ -917,22 +1168,27 @@ class PhotoSorter {
     }
   }
 
-  async walkFiles(rootPath) {
+  async walkFiles(rootPath, stageLabel = 'Scanning files') {
     const files = [];
     let skippedSymlinks = 0;
     let skippedUnreadableEntries = 0;
     const failures = [];
     const pending = [rootPath];
+    let scannedDirectories = 0;
+
+    this.progress.startStage(stageLabel, null, '0 directories | 0 files');
 
     while (pending.length > 0) {
       const currentPath = pending.pop();
       let entries;
+      scannedDirectories += 1;
 
       try {
         entries = await fs.readdir(currentPath, { withFileTypes: true });
       } catch (error) {
         skippedUnreadableEntries += 1;
         failures.push({ source: currentPath, message: error.message });
+        this.progress.set(undefined, `${formatCount(scannedDirectories)} directories | ${formatCount(files.length)} files | unreadable ${formatCount(skippedUnreadableEntries)}`);
         continue;
       }
 
@@ -975,9 +1231,12 @@ class PhotoSorter {
           stats
         });
       }
+
+      this.progress.set(undefined, `${formatCount(scannedDirectories)} directories | ${formatCount(files.length)} files | unreadable ${formatCount(skippedUnreadableEntries)}`);
     }
 
     files.sort((left, right) => left.absPath.localeCompare(right.absPath));
+    this.progress.finishStage(`${formatCount(scannedDirectories)} directories | ${formatCount(files.length)} files | unreadable ${formatCount(skippedUnreadableEntries)}`);
     return { files, skippedSymlinks, skippedUnreadableEntries, failures };
   }
 }
